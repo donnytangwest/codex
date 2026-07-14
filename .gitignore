@@ -1,0 +1,14 @@
+.DS_Store
+empty.txt
+outputs/
+*.xlsx
+*.xls
+*.csv
+*.tsv
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.log
+*.tmp
+!warehouse_web/assets/*.xlsx

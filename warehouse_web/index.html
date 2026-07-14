@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>仓库客户匹配矩阵</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div>
+      <p class="eyebrow">海外仓运营分析</p>
+      <h1>仓库客户匹配矩阵与业务预测</h1>
+    </div>
+    <nav class="top-actions" aria-label="输出文件">
+      <a class="button" href="assets/仓库客户匹配矩阵_业务预测.xlsx">下载Excel</a>
+      <a class="button" href="data/业务预测.json">业务预测JSON</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="tabs" role="tablist" aria-label="分析页签">
+      <button class="tab is-active" type="button" data-tab="overview" role="tab" aria-selected="true">总览</button>
+      <button class="tab" type="button" data-tab="warehouses" role="tab" aria-selected="false">仓库画像</button>
+      <button class="tab" type="button" data-tab="matching" role="tab" aria-selected="false">匹配矩阵</button>
+      <button class="tab" type="button" data-tab="customerMatrix" role="tab" aria-selected="false">客户维度主辅仓展示</button>
+      <button class="tab" type="button" data-tab="forecast" role="tab" aria-selected="false">业务预测</button>
+      <button class="tab" type="button" data-tab="rules" role="tab" aria-selected="false">规则说明</button>
+    </div>
+
+    <section id="overview" class="tab-panel is-active" role="tabpanel"></section>
+    <section id="warehouses" class="tab-panel" role="tabpanel"></section>
+    <section id="matching" class="tab-panel" role="tabpanel"></section>
+    <section id="customerMatrix" class="tab-panel" role="tabpanel"></section>
+    <section id="forecast" class="tab-panel" role="tabpanel"></section>
+    <section id="rules" class="tab-panel" role="tabpanel"></section>
+  </main>
+
+  <template id="loading-template">
+    <div class="empty-state">数据加载中...</div>
+  </template>
+
+  <script src="app.js"></script>
+</body>
+</html>
