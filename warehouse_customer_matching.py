@@ -269,6 +269,50 @@ def load_warehouse_profile() -> pd.DataFrame:
     return profile
 
 
+def load_movement_v2() -> pd.DataFrame:
+    movement_path = BASE_DIR / "近60天出入库记录v2.xlsx"
+    if not movement_path.exists():
+        return pd.DataFrame(
+            columns=["仓库", "产品代码", "近60天ToB出库件数", "近60天ToC出库件数", "近60天入库件数"]
+        )
+
+    frames: list[pd.DataFrame] = []
+    xls = pd.ExcelFile(movement_path)
+    for sheet in xls.sheet_names:
+        if not sheet.startswith("Result"):
+            continue
+        df = pd.read_excel(
+            movement_path,
+            sheet_name=sheet,
+            usecols=["warehouse_code", "product_barcode", "ToB出库数量", "ToC出库数量", "入库数量"],
+        )
+        frames.append(df)
+
+    if not frames:
+        return pd.DataFrame(
+            columns=["仓库", "产品代码", "近60天ToB出库件数", "近60天ToC出库件数", "近60天入库件数"]
+        )
+
+    movement = pd.concat(frames, ignore_index=True)
+    movement["仓库"] = clean_text(movement["warehouse_code"])
+    movement["产品代码"] = clean_text(movement["product_barcode"])
+    for col in ["ToB出库数量", "ToC出库数量", "入库数量"]:
+        movement[col] = to_number(movement[col])
+    movement = movement[(movement["仓库"] != "") & (movement["产品代码"] != "")]
+    movement = (
+        movement.groupby(["仓库", "产品代码"], as_index=False)[["ToB出库数量", "ToC出库数量", "入库数量"]]
+        .sum()
+        .rename(
+            columns={
+                "ToB出库数量": "近60天ToB出库件数_v2",
+                "ToC出库数量": "近60天ToC出库件数_v2",
+                "入库数量": "近60天入库件数_v2",
+            }
+        )
+    )
+    return movement
+
+
 def load_inventory(warehouse_profile: pd.DataFrame) -> pd.DataFrame:
     needed_cols = [
         "仓库",
@@ -299,6 +343,18 @@ def load_inventory(warehouse_profile: pd.DataFrame) -> pd.DataFrame:
     inv = inv[(inv["仓库"] != "") & (inv["客户代码"] != "")]
     inv = inv[~inv["仓库"].isin(EXCLUDED_WAREHOUSES)].copy()
     inv = inv[inv["客户类型"].eq("普通")].copy()
+
+    movement = load_movement_v2()
+    if not movement.empty:
+        inv = inv.merge(movement, on=["仓库", "产品代码"], how="left")
+        inv["近60天出入库数据来源"] = np.where(inv["近60天入库件数_v2"].notna(), "近60天出入库记录v2", "近60天出入库记录v2-无记录")
+        inv["近60天入库件数"] = inv["近60天入库件数_v2"].fillna(0)
+        inv["近60天ToB出库件数"] = inv["近60天ToB出库件数_v2"].fillna(0)
+        inv["近60天ToC出库件数"] = inv["近60天ToC出库件数_v2"].fillna(0)
+        inv = inv.drop(columns=["近60天入库件数_v2", "近60天ToB出库件数_v2", "近60天ToC出库件数_v2"])
+    else:
+        inv["近60天出入库数据来源"] = "全量库存数据"
+    inv["近60天出入库v2匹配"] = np.where(inv["近60天出入库数据来源"].eq("近60天出入库记录v2"), 1, 0)
 
     region_map = dict(zip(warehouse_profile["仓库代码"], warehouse_profile["地区"]))
     inv["地区"] = inv["仓库"].map(region_map)
@@ -487,6 +543,7 @@ def build_customer_profiles(inv: pd.DataFrame, customer_revenue: pd.DataFrame) -
         总数量=("库存数量-QTY", "sum"),
         托数=("托数-Pallets", "sum"),
         SKU数=("产品代码", "nunique"),
+        近60天出入库v2匹配SKU行数=("近60天出入库v2匹配", "sum"),
         近60天入库件数=("近60天入库件数", "sum"),
         近60天ToB出库件数=("近60天ToB出库件数", "sum"),
         近60天ToC出库件数=("近60天ToC出库件数", "sum"),
@@ -551,6 +608,7 @@ def build_customer_profiles(inv: pd.DataFrame, customer_revenue: pd.DataFrame) -
         区域体积=("总体积-VOL", "sum"),
         区域数量=("库存数量-QTY", "sum"),
         区域SKU数=("产品代码", "nunique"),
+        区域近60天出入库v2匹配SKU行数=("近60天出入库v2匹配", "sum"),
         区域近60天入库件数=("近60天入库件数", "sum"),
         区域近60天ToB出库件数=("近60天ToB出库件数", "sum"),
         区域近60天ToC出库件数=("近60天ToC出库件数", "sum"),
