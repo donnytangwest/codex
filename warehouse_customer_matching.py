@@ -102,7 +102,9 @@ def classify_warehouse_type(warehouse: str, rack_ratio: float | int | None) -> s
     return "RACK"
 
 
-def score_type_match(warehouse_type: str, floor_pct: float, rack_pct: float, neutral_pct: float) -> float:
+def score_type_match(
+    warehouse_type: str, floor_pct: float, rack_pct: float, neutral_pct: float, max_score: float = 25
+) -> float:
     weights = {
         "FLOOR": {"floor": 50, "neutral": 30, "rack": 10},
         "FLOOR_MIX": {"floor": 35, "neutral": 35, "rack": 20},
@@ -112,39 +114,47 @@ def score_type_match(warehouse_type: str, floor_pct: float, rack_pct: float, neu
     w = weights.get(warehouse_type, weights["MIXED"])
     raw = floor_pct * w["floor"] + neutral_pct * w["neutral"] + rack_pct * w["rack"]
     max_weight = max(w.values()) or 1
-    return round(min(40, raw / max_weight * 40), 2)
+    return round(min(max_score, raw / max_weight * max_score), 2)
 
 
-def score_capacity(is_overflow: bool, reasonable_capacity: float, region_cabs: float) -> float:
+def score_capacity(is_overflow: bool, reasonable_capacity: float, region_cabs: float, max_score: float = 25) -> float:
     if is_overflow:
-        return 2.0
+        return 0.0
     if region_cabs <= 0:
-        return 20.0
+        return max_score
     if reasonable_capacity <= 0:
         return 0.0
-    return round(min(20, reasonable_capacity / region_cabs * 20), 2)
+    return round(min(max_score, reasonable_capacity / region_cabs * max_score), 2)
 
 
-def score_bc_match(warehouse_type: str, tob_ratio: float) -> float:
+def score_stock_inertia(candidate_share: float, is_current_max: bool) -> float:
+    if candidate_share <= 0:
+        return 0.0
+    if is_current_max:
+        return round(min(20, 10 + 10 * candidate_share), 2)
+    return round(min(12, 12 * candidate_share), 2)
+
+
+def score_bc_match(warehouse_type: str, tob_ratio: float, max_score: float = 10) -> float:
     tob_ratio = 0.5 if pd.isna(tob_ratio) else float(tob_ratio)
     toc_ratio = 1 - tob_ratio
     if warehouse_type == "FLOOR":
-        score = 7.5 + 7.5 * tob_ratio
+        score = 5 + 5 * tob_ratio
     elif warehouse_type == "FLOOR_MIX":
-        score = 8.0 + 5.0 * tob_ratio
+        score = 5.5 + 3.5 * tob_ratio
     elif warehouse_type == "RACK":
-        score = 7.5 + 7.5 * toc_ratio
+        score = 5 + 5 * toc_ratio
     else:
-        score = 12.0
-    return round(min(15, max(0, score)), 2)
+        score = 8.0
+    return round(min(max_score, max(0, score)), 2)
 
 
-def score_throughput(warehouse_daily_cabs: float, customer_daily_cabs: float) -> float:
+def score_throughput(warehouse_daily_cabs: float, customer_daily_cabs: float, max_score: float = 10) -> float:
     if customer_daily_cabs <= 0:
-        return 15.0
+        return max_score
     if warehouse_daily_cabs <= 0:
         return 0.0
-    return round(min(15, warehouse_daily_cabs / customer_daily_cabs * 15), 2)
+    return round(min(max_score, warehouse_daily_cabs / customer_daily_cabs * max_score), 2)
 
 
 def grade_score(score: float) -> str:
@@ -334,18 +344,98 @@ def load_revenue() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     return cust, wh_cust, wh_month
 
 
-def load_lock_reference() -> tuple[pd.DataFrame, pd.DataFrame]:
-    override_rows = [
-        {
-            "客户代码": customer,
-            "区域": region,
-            "主仓": main,
-            "辅仓": aux or "",
-            "规则来源": "LOCKIN_OVERRIDES",
+def load_special_lock_rules() -> pd.DataFrame:
+    special_path = BASE_DIR / "客户锁仓特殊要求.xlsx"
+    if not special_path.exists():
+        return pd.DataFrame(columns=["客户代码", "区域", "主仓", "辅仓", "规则来源"])
+
+    raw = pd.read_excel(special_path, sheet_name=0, header=None)
+    if len(raw) < 3:
+        return pd.DataFrame(columns=["客户代码", "区域", "主仓", "辅仓", "规则来源"])
+
+    top_headers = raw.iloc[0].fillna("").astype(str).str.strip().tolist()
+    sub_headers = raw.iloc[1].fillna("").astype(str).str.strip().tolist()
+    customer_col = next(
+        (idx for idx, value in enumerate(sub_headers) if value in {"客户代码", "客户", "CustomerCode"}),
+        0,
+    )
+
+    region_by_col: dict[int, str] = {}
+    current_region = ""
+    for idx, value in enumerate(top_headers):
+        if idx == customer_col:
+            continue
+        if value and not value.startswith("Unnamed"):
+            current_region = value
+        if current_region:
+            region_by_col[idx] = current_region
+
+    groups: list[tuple[str, int, int | None]] = []
+    for idx, header in enumerate(sub_headers):
+        if header != "主仓" or idx not in region_by_col:
+            continue
+        region = region_by_col[idx]
+        aux_col = next(
+            (
+                aux_idx
+                for aux_idx in range(idx + 1, len(sub_headers))
+                if region_by_col.get(aux_idx) == region and sub_headers[aux_idx] == "辅仓"
+            ),
+            None,
+        )
+        groups.append((region, idx, aux_col))
+
+    rows: list[dict] = []
+    for row_idx in range(2, len(raw)):
+        customer = str(raw.iat[row_idx, customer_col] if pd.notna(raw.iat[row_idx, customer_col]) else "").strip()
+        if not customer:
+            continue
+        for region, main_col, aux_col in groups:
+            main = str(raw.iat[row_idx, main_col] if pd.notna(raw.iat[row_idx, main_col]) else "").strip()
+            aux = str(raw.iat[row_idx, aux_col] if aux_col is not None and pd.notna(raw.iat[row_idx, aux_col]) else "").strip()
+            if main:
+                rows.append(
+                    {
+                        "客户代码": customer,
+                        "区域": region,
+                        "主仓": main,
+                        "辅仓": aux,
+                        "规则来源": "客户锁仓特殊要求",
+                    }
+                )
+    return pd.DataFrame(rows).drop_duplicates(["客户代码", "区域"], keep="first")
+
+
+def load_lock_reference() -> tuple[dict[tuple[str, str], dict], pd.DataFrame, pd.DataFrame]:
+    special_df = load_special_lock_rules()
+    special_keys = set(zip(special_df.get("客户代码", []), special_df.get("区域", [])))
+    override_rows = special_df.to_dict("records")
+
+    # Keep legacy locks only where the new special file has no explicit rule.
+    for (customer, region), (main, aux) in LOCKIN_OVERRIDES.items():
+        if (customer, region) in special_keys:
+            continue
+        override_rows.append(
+            {
+                "客户代码": customer,
+                "区域": region,
+                "主仓": main,
+                "辅仓": aux or "",
+                "规则来源": "历史内置锁仓规则",
+            }
+        )
+
+    override_df = pd.DataFrame(override_rows)
+    if not override_df.empty:
+        override_df = override_df.sort_values(["区域", "客户代码", "规则来源"]).reset_index(drop=True)
+    lock_rules = {
+        (row["客户代码"], row["区域"]): {
+            "main": row["主仓"],
+            "aux": row["辅仓"] if row["辅仓"] else None,
+            "source": row["规则来源"],
         }
-        for (customer, region), (main, aux) in LOCKIN_OVERRIDES.items()
-    ]
-    override_df = pd.DataFrame(override_rows).sort_values(["区域", "客户代码"]).reset_index(drop=True)
+        for _, row in override_df.iterrows()
+    }
 
     lock_path = BASE_DIR / "客户锁仓清单---不展示半托管客户.xlsx"
     reference_rows: list[dict] = []
@@ -388,10 +478,10 @@ def load_lock_reference() -> tuple[pd.DataFrame, pd.DataFrame]:
     reference_df = pd.DataFrame(reference_rows)
     if not reference_df.empty:
         reference_df = reference_df.sort_values(["来源Sheet", "客户代码"]).reset_index(drop=True)
-    return override_df, reference_df
+    return lock_rules, override_df, reference_df
 
 
-def build_customer_profiles(inv: pd.DataFrame, customer_revenue: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def build_customer_profiles(inv: pd.DataFrame, customer_revenue: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     total = inv.groupby("客户代码").agg(
         总体积=("总体积-VOL", "sum"),
         总数量=("库存数量-QTY", "sum"),
@@ -486,15 +576,67 @@ def build_customer_profiles(inv: pd.DataFrame, customer_revenue: pd.DataFrame) -
         region["区域近60天出库件数"] * region["区域平均单件体积"] / CBM_PER_CONTAINER / 2
     )
 
+    wh_region = inv.groupby(["客户代码", "地区", "仓库"], as_index=False).agg(
+        仓库体积=("总体积-VOL", "sum"),
+        仓库数量=("库存数量-QTY", "sum"),
+        仓库SKU数=("产品代码", "nunique"),
+    )
+    wh_region["仓库柜量"] = wh_region["仓库体积"] / CBM_PER_CONTAINER
+    wh_region = wh_region.merge(region[["客户代码", "地区", "区域体积"]], on=["客户代码", "地区"], how="left")
+    wh_region["仓库体积占比"] = np.where(
+        wh_region["区域体积"] > 0,
+        wh_region["仓库体积"] / wh_region["区域体积"],
+        0,
+    )
+    wh_region = wh_region.sort_values(
+        ["客户代码", "地区", "仓库体积"], ascending=[True, True, False]
+    )
+    wh_region["库存仓排名"] = wh_region.groupby(["客户代码", "地区"]).cumcount() + 1
+    top1 = wh_region[wh_region["库存仓排名"].eq(1)][
+        ["客户代码", "地区", "仓库", "仓库体积", "仓库柜量", "仓库体积占比"]
+    ].rename(
+        columns={
+            "仓库": "当前最大库存仓",
+            "仓库体积": "当前最大仓体积",
+            "仓库柜量": "当前最大仓柜量",
+            "仓库体积占比": "当前最大仓占比",
+        }
+    )
+    top2 = wh_region[wh_region["库存仓排名"].eq(2)][
+        ["客户代码", "地区", "仓库", "仓库体积", "仓库柜量"]
+    ].rename(
+        columns={
+            "仓库": "第二库存仓",
+            "仓库体积": "第二库存仓体积",
+            "仓库柜量": "第二库存仓柜量",
+        }
+    )
+    region = region.merge(top1, on=["客户代码", "地区"], how="left").merge(
+        top2, on=["客户代码", "地区"], how="left"
+    )
+    for col in ["当前最大库存仓", "第二库存仓"]:
+        region[col] = region[col].fillna("")
+    for col in ["当前最大仓体积", "当前最大仓柜量", "当前最大仓占比", "第二库存仓体积", "第二库存仓柜量"]:
+        region[col] = region[col].fillna(0)
+
     profile = profile.sort_values("总柜量", ascending=False).reset_index(drop=True)
-    return profile, region
+    return profile, region, wh_region
 
 
 def build_matching(
-    warehouse_profile: pd.DataFrame, customer_profile: pd.DataFrame, customer_region: pd.DataFrame
+    warehouse_profile: pd.DataFrame,
+    customer_profile: pd.DataFrame,
+    customer_region: pd.DataFrame,
+    customer_warehouse: pd.DataFrame,
+    lock_rules: dict[tuple[str, str], dict],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     wh_candidates = warehouse_profile[warehouse_profile["仓库类型码"].ne("FT")].copy()
+    wh_lookup = warehouse_profile.set_index("仓库代码").to_dict("index")
     cust_lookup = customer_profile.set_index("客户代码").to_dict("index")
+    stock_share_lookup = {
+        (row["客户代码"], row["地区"], row["仓库"]): float(row["仓库体积占比"])
+        for _, row in customer_warehouse.iterrows()
+    }
     detail_rows: list[dict] = []
     summary_rows: list[dict] = []
 
@@ -508,6 +650,13 @@ def build_matching(
         region_cabs = float(region_row["区域柜量"])
         tob_ratio = float(region_row["区域ToB出库占比"])
         daily_cabs = float(region_row["区域日均处理柜量"])
+        current_max_wh = str(region_row.get("当前最大库存仓", "") or "")
+        current_max_volume = float(region_row.get("当前最大仓体积", 0) or 0)
+        current_max_cabs = float(region_row.get("当前最大仓柜量", 0) or 0)
+        current_max_share = float(region_row.get("当前最大仓占比", 0) or 0)
+        second_wh = str(region_row.get("第二库存仓", "") or "")
+        second_volume = float(region_row.get("第二库存仓体积", 0) or 0)
+        second_cabs = float(region_row.get("第二库存仓柜量", 0) or 0)
         available = wh_candidates[wh_candidates["地区"].eq(region)].copy()
         available = available[
             ~((available["仓库代码"].eq("WPLA18")) & (~pd.Series(customer, index=available.index).isin(LA18_ALLOWED_CUSTOMERS)))
@@ -518,32 +667,50 @@ def build_matching(
             warehouse = wh["仓库代码"]
             wh_type = wh["仓库类型码"]
             is_overflow = wh["是否爆仓"] == "是"
-            type_score = score_type_match(wh_type, floor_pct, rack_pct, neutral_pct)
-            cap_score = score_capacity(is_overflow, float(wh["合理可进柜量"]), region_cabs)
+            candidate_share = stock_share_lookup.get((customer, region, warehouse), 0.0)
+            inertia_score = score_stock_inertia(candidate_share, warehouse == current_max_wh)
+            type_score = score_type_match(wh_type, floor_pct, rack_pct, neutral_pct, max_score=25)
+            cap_score = score_capacity(is_overflow, float(wh["合理可进柜量"]), region_cabs, max_score=25)
             bc_score = score_bc_match(wh_type, tob_ratio)
             throughput_score = score_throughput(float(wh["日均处理柜量"]), daily_cabs)
-            total_score = round(type_score + cap_score + bc_score + throughput_score + 10, 2)
+            region_score = 10
+            total_score = round(inertia_score + cap_score + type_score + bc_score + throughput_score + region_score, 2)
+            capacity = float(wh["合理可进柜量"])
+            capacity_coverage = capacity / region_cabs * 100 if region_cabs > 0 else np.nan
+            capacity_enough = "是" if (not is_overflow and capacity >= region_cabs and region_cabs > 0) else "否"
             row = {
                 "客户代码": customer,
                 "区域": region,
                 "候选仓": warehouse,
                 "仓库类型码": wh_type,
                 "区域柜量": round(region_cabs, 4),
+                "当前最大库存仓": current_max_wh,
+                "当前最大仓体积": round(current_max_volume, 4),
+                "当前最大仓柜量": round(current_max_cabs, 4),
+                "当前最大仓占比%": round(current_max_share * 100, 2),
+                "第二库存仓": second_wh,
+                "第二库存仓体积": round(second_volume, 4),
+                "第二库存仓柜量": round(second_cabs, 4),
+                "候选仓当前库存占比%": round(candidate_share * 100, 2),
                 "地堆友好%": round(floor_pct * 100, 2),
                 "货架友好%": round(rack_pct * 100, 2),
                 "中性%": round(neutral_pct * 100, 2),
                 "区域ToB出库占比%": round(tob_ratio * 100, 2),
-                "货型匹配得分": type_score,
+                "库存惯性得分": inertia_score,
                 "库容匹配得分": cap_score,
+                "货型匹配得分": type_score,
                 "B/C匹配得分": bc_score,
                 "处理量匹配得分": throughput_score,
-                "区域匹配得分": 10,
+                "区域匹配得分": region_score,
                 "总分": total_score,
                 "匹配等级": grade_score(total_score),
-                "候选仓合理可进柜量": round(float(wh["合理可进柜量"]), 4),
+                "候选仓合理可进柜量": round(capacity, 4),
+                "候选仓容量覆盖率%": round(capacity_coverage, 2) if not pd.isna(capacity_coverage) else np.nan,
+                "候选仓容量是否足够": capacity_enough,
                 "候选仓日均处理柜量": round(float(wh["日均处理柜量"]), 4),
                 "候选仓是否爆仓": wh["是否爆仓"],
-                "是否锁仓覆盖候选": "是" if (customer, region) in LOCKIN_OVERRIDES else "否",
+                "是否锁仓覆盖候选": "是" if (customer, region) in lock_rules else "否",
+                "锁仓来源": lock_rules.get((customer, region), {}).get("source", ""),
             }
             rows_for_pair.append(row)
             detail_rows.append(row)
@@ -551,11 +718,26 @@ def build_matching(
         rows_for_pair = sorted(rows_for_pair, key=lambda x: x["总分"], reverse=True)
         main = rows_for_pair[0] if rows_for_pair else None
         aux = rows_for_pair[1] if len(rows_for_pair) > 1 else None
-        locked = (customer, region) in LOCKIN_OVERRIDES
+        locked = (customer, region) in lock_rules
+        lock_source = ""
         reason_prefix = ""
         if locked:
-            main_wh, aux_wh = LOCKIN_OVERRIDES[(customer, region)]
-            main = next((r for r in rows_for_pair if r["候选仓"] == main_wh), None) or {"候选仓": main_wh, "总分": np.nan, "匹配等级": ""}
+            rule = lock_rules[(customer, region)]
+            main_wh, aux_wh = rule["main"], rule.get("aux")
+            lock_source = rule.get("source", "")
+            fallback_wh = wh_lookup.get(main_wh, {})
+            fallback_cap = float(fallback_wh.get("合理可进柜量", 0) or 0)
+            fallback_overflow = fallback_wh.get("是否爆仓", "")
+            fallback_coverage = fallback_cap / region_cabs * 100 if region_cabs > 0 else np.nan
+            main = next((r for r in rows_for_pair if r["候选仓"] == main_wh), None) or {
+                "候选仓": main_wh,
+                "总分": np.nan,
+                "匹配等级": "",
+                "候选仓合理可进柜量": fallback_cap,
+                "候选仓容量覆盖率%": round(fallback_coverage, 2) if not pd.isna(fallback_coverage) else np.nan,
+                "候选仓容量是否足够": "是" if fallback_overflow != "是" and fallback_cap >= region_cabs and region_cabs > 0 else "否",
+                "候选仓是否爆仓": fallback_overflow,
+            }
             aux = (
                 next((r for r in rows_for_pair if r["候选仓"] == aux_wh), None)
                 if aux_wh
@@ -563,8 +745,20 @@ def build_matching(
             )
             if aux_wh and aux is None:
                 aux = {"候选仓": aux_wh, "总分": np.nan, "匹配等级": ""}
-            reason_prefix = "锁仓规则覆盖；"
+            reason_prefix = f"{lock_source}硬锁仓；"
 
+        main_cap = float(main.get("候选仓合理可进柜量", 0) or 0) if main else 0
+        main_enough = main.get("候选仓容量是否足够", "否") if main else "否"
+        split_cabs = max(0, region_cabs - main_cap) if main else region_cabs
+        capacity_risk = ""
+        if main:
+            if main.get("候选仓是否爆仓") == "是":
+                capacity_risk = "主仓当前爆仓"
+            elif main_enough != "是":
+                capacity_risk = "主仓可进柜量不足，建议辅仓分流"
+            elif main.get("候选仓") not in wh_lookup:
+                capacity_risk = "主仓库容资料缺失"
+        is_main_current_max = "是" if main and main.get("候选仓") == current_max_wh else "否"
         if main:
             reason = (
                 f"{reason_prefix}主仓{main['候选仓']}：{main.get('匹配等级', '')}，"
@@ -572,11 +766,15 @@ def build_matching(
             )
             if not locked:
                 reason += (
-                    f"货型{main.get('货型匹配得分', np.nan)}/40、"
-                    f"库容{main.get('库容匹配得分', np.nan)}/20、"
-                    f"B/C{main.get('B/C匹配得分', np.nan)}/15、"
-                    f"处理{main.get('处理量匹配得分', np.nan)}/15"
+                    f"当前最大库存仓{current_max_wh}占比{round(current_max_share * 100, 2)}%；"
+                    f"库存惯性{main.get('库存惯性得分', np.nan)}/20、"
+                    f"库容{main.get('库容匹配得分', np.nan)}/25、"
+                    f"货型{main.get('货型匹配得分', np.nan)}/25、"
+                    f"B/C{main.get('B/C匹配得分', np.nan)}/10、"
+                    f"处理{main.get('处理量匹配得分', np.nan)}/10"
                 )
+            if capacity_risk:
+                reason += capacity_risk if reason.endswith("；") else f"；{capacity_risk}"
         else:
             reason = "该区域无可用候选仓"
 
@@ -590,15 +788,29 @@ def build_matching(
                 "区域SKU数": int(region_row["区域SKU数"]),
                 "区域ToB出库占比%": round(tob_ratio * 100, 2),
                 "区域日均处理柜量": round(daily_cabs, 4),
+                "当前最大库存仓": current_max_wh,
+                "当前最大仓体积": round(current_max_volume, 4),
+                "当前最大仓柜量": round(current_max_cabs, 4),
+                "当前最大仓占比%": round(current_max_share * 100, 2),
+                "第二库存仓": second_wh,
+                "第二库存仓体积": round(second_volume, 4),
+                "第二库存仓柜量": round(second_cabs, 4),
                 "预测月入库柜量": round(float(region_row["预测月入库柜量"]), 4),
                 "预测月出库柜量": round(float(region_row["预测月出库柜量"]), 4),
                 "主仓": main["候选仓"] if main else "",
                 "主仓得分": main.get("总分", np.nan) if main else np.nan,
                 "主仓等级": main.get("匹配等级", "") if main else "",
+                "主仓是否当前最大库存仓": is_main_current_max,
+                "主仓可进柜量": round(main_cap, 4),
+                "主仓容量覆盖率%": round(main_cap / region_cabs * 100, 2) if region_cabs > 0 else np.nan,
+                "主仓容量是否足够": main_enough,
+                "建议辅仓分流柜量": round(split_cabs, 4),
+                "容量风险说明": capacity_risk,
                 "辅仓": aux["候选仓"] if aux else "",
                 "辅仓得分": aux.get("总分", np.nan) if aux else np.nan,
                 "辅仓等级": aux.get("匹配等级", "") if aux else "",
                 "是否锁仓覆盖": "是" if locked else "否",
+                "锁仓来源": lock_source,
                 "分配原因": reason,
             }
         )
@@ -726,8 +938,12 @@ def build_customer_matrix(customer_profile: pd.DataFrame, matching_summary: pd.D
         for region in REGION_ORDER:
             matched = match_lookup.get((customer["客户代码"], region))
             row[f"{region}柜量"] = round(float(matched["区域柜量"]), 4) if matched is not None else 0
+            row[f"{region}当前最大库存仓"] = matched["当前最大库存仓"] if matched is not None else ""
+            row[f"{region}当前最大仓占比%"] = matched["当前最大仓占比%"] if matched is not None else ""
             row[f"{region}主仓"] = matched["主仓"] if matched is not None else ""
             row[f"{region}辅仓"] = matched["辅仓"] if matched is not None else ""
+            row[f"{region}主仓容量是否足够"] = matched["主仓容量是否足够"] if matched is not None else ""
+            row[f"{region}建议辅仓分流柜量"] = matched["建议辅仓分流柜量"] if matched is not None else ""
             row[f"{region}分配原因"] = matched["分配原因"] if matched is not None else ""
         rows.append(row)
     return pd.DataFrame(rows)
@@ -1012,15 +1228,18 @@ def main() -> None:
     warehouse_profile = load_warehouse_profile()
     inventory = load_inventory(warehouse_profile)
     customer_revenue, warehouse_customer_revenue, warehouse_month_revenue = load_revenue()
-    lock_override_df, lock_reference_df = load_lock_reference()
-    customer_profile, customer_region = build_customer_profiles(inventory, customer_revenue)
-    matching_detail, matching_summary = build_matching(warehouse_profile, customer_profile, customer_region)
+    lock_rules, lock_override_df, lock_reference_df = load_lock_reference()
+    customer_profile, customer_region, customer_warehouse = build_customer_profiles(inventory, customer_revenue)
+    matching_detail, matching_summary = build_matching(
+        warehouse_profile, customer_profile, customer_region, customer_warehouse, lock_rules
+    )
     business_prediction = build_business_prediction(warehouse_profile, matching_summary, warehouse_month_revenue)
     customer_matrix = build_customer_matrix(customer_profile, matching_summary)
 
     frames = {
         "仓库画像": warehouse_profile,
         "客户画像": customer_profile,
+        "客户区域库存分布": customer_warehouse,
         "匹配明细": matching_detail,
         "匹配汇总": matching_summary,
         "业务预测": business_prediction,

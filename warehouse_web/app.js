@@ -1,6 +1,7 @@
 const DATA_FILES = {
   warehouse: "data/仓库画像.json",
   customerProfile: "data/客户画像.json",
+  customerWarehouse: "data/客户区域库存分布.json",
   matchSummary: "data/匹配汇总.json",
   customerMatrix: "data/客户维度主辅仓.json",
   forecast: "data/业务预测.json",
@@ -205,7 +206,7 @@ function renderMatching() {
   panel.innerHTML = `
     <div class="card">
       <h2>客户 × 区域匹配矩阵</h2>
-      <p class="table-note">展示每个客户在有库存区域的主仓、辅仓、得分等级和分配原因。</p>
+      <p class="table-note">展示每个客户在有库存区域的当前最大库存仓、锁仓来源、容量承接与主辅仓推荐。</p>
       <div id="matchingTable"></div>
     </div>
   `;
@@ -224,14 +225,22 @@ function renderMatching() {
       col("客户价值类型", "badge"),
       col("区域柜量", "number"),
       col("区域SKU数", "number"),
+      col("当前最大库存仓"),
+      col("当前最大仓占比%", "percent"),
       col("区域ToB出库占比%", "percent"),
       col("主仓"),
+      col("主仓是否当前最大库存仓", "badge"),
       col("主仓得分", "number"),
       col("主仓等级", "badge"),
+      col("主仓可进柜量", "number"),
+      col("主仓容量是否足够", "badge"),
+      col("建议辅仓分流柜量", "number"),
       col("辅仓"),
       col("辅仓得分", "number"),
       col("辅仓等级", "badge"),
       col("是否锁仓覆盖", "badge"),
+      col("锁仓来源"),
+      col("容量风险说明"),
       col("分配原因", "reason")
     ]
   });
@@ -245,15 +254,19 @@ function renderCustomerMatrix() {
     col("总柜量", "number"),
     ...REGION_ORDER.flatMap(region => [
       col(`${region}柜量`, "number"),
+      col(`${region}当前最大库存仓`),
+      col(`${region}当前最大仓占比%`, "percent"),
       col(`${region}主仓`),
       col(`${region}辅仓`),
+      col(`${region}主仓容量是否足够`, "badge"),
+      col(`${region}建议辅仓分流柜量`, "number"),
       col(`${region}分配原因`, "reason")
     ])
   ];
   panel.innerHTML = `
     <div class="card">
       <h2>客户维度主辅仓配置</h2>
-      <p class="table-note">每个客户一行，横向展示七大区域的柜量、主仓、辅仓和分配原因。</p>
+      <p class="table-note">每个客户一行，横向展示七大区域的柜量、当前最大库存仓、主辅仓、容量承接和分配原因。</p>
       <div id="customerMatrixTable"></div>
     </div>
   `;
@@ -345,7 +358,8 @@ function renderRules() {
           <div><dt>仓库类型</dt><dd>大货架比例 =0 为 FLOOR，0.01~0.29 为 FLOOR_MIX，0.3~0.5 为 MIXED，>0.5 为 RACK。</dd></div>
           <div><dt>货型分类</dt><dd>地堆友好：XL1, XL2, XL3, XL4, L2；货架友好：XS, S, M；中性：L1。</dd></div>
           <div><dt>关键常量</dt><dd>每柜体积 64.86 CBM；小客户阈值区域柜量小于 3 柜；锁仓风险阈值预测使用率大于 120%。</dd></div>
-          <div><dt>匹配评分</dt><dd>货型 40 分、库容 20 分、B/C 15 分、处理量 15 分、区域 10 分，按最高分选主仓、次高分选辅仓。</dd></div>
+          <div><dt>锁仓优先级</dt><dd>“客户锁仓特殊要求”优先级最高，表内客户严格按指定主仓/辅仓执行；未被特殊文件覆盖的历史锁仓规则作为补充。</dd></div>
+          <div><dt>匹配评分</dt><dd>库存惯性 20 分、容量承接 25 分、货型 25 分、B/C 10 分、处理量 10 分、区域 10 分，按最高分选主仓、次高分选辅仓。</dd></div>
         </dl>
       </div>
       <div class="card">
